@@ -4,3 +4,4 @@ cross_platform/target/
 cross_platform/apps/*/node_modules/
 cross_platform/apps/*/src-tauri/gen/
 cross_platform/.claude/
+xcuserdata/
