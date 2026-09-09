@@ -47,6 +47,10 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Run core tests
+        working-directory: cross_platform
+        run: cargo test -p exam-monitor-core
+
       - name: Install server dependencies
         working-directory: cross_platform/apps/server
         run: npm ci
