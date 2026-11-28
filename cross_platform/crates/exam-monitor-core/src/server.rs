@@ -1,4 +1,6 @@
-use crate::discovery::{code_in, discovery_targets, with_code, DISCOVER_MESSAGE, SERVER_MESSAGE};
+use crate::discovery::{
+    discovery_targets, room_tag, tag_in, with_room_tag, DISCOVER_MESSAGE, SERVER_MESSAGE,
+};
 use crate::logging::SessionLogger;
 use crate::protocol::{
     parse_identity, read_packet, write_packet, PacketType, CLIENT_CAPTURE_FAILED,
@@ -454,20 +456,21 @@ fn run_tcp_listener(
 /// What to answer a discovery datagram with, if anything.
 ///
 /// A bare `discover` comes from an older client and gets a bare `server`. A
-/// coded probe is answered only when it names this room, so students of
-/// another room that hashed to the same port never lock onto this one. A room
-/// without a code (tests, legacy) answers any coded probe.
+/// tagged probe is answered only when it carries this room's tag, so students
+/// of another room that hashed to the same port never lock onto this one. A
+/// room without a code (tests, legacy) echoes any tag back.
 fn probe_reply(datagram: &[u8], join_code: &str) -> Option<Vec<u8>> {
     if datagram == DISCOVER_MESSAGE {
         return Some(SERVER_MESSAGE.to_vec());
     }
-    let asked = code_in(datagram, DISCOVER_MESSAGE)?;
+    let asked = tag_in(datagram, DISCOVER_MESSAGE)?;
     if join_code.is_empty() {
-        return Some(with_code(SERVER_MESSAGE, &String::from_utf8_lossy(asked)));
+        let mut reply = SERVER_MESSAGE.to_vec();
+        reply.push(b':');
+        reply.extend_from_slice(asked);
+        return Some(reply);
     }
-    asked
-        .eq_ignore_ascii_case(join_code.as_bytes())
-        .then(|| with_code(SERVER_MESSAGE, join_code))
+    (asked == room_tag(join_code).as_bytes()).then(|| with_room_tag(SERVER_MESSAGE, join_code))
 }
 
 fn run_udp_discovery(
@@ -513,7 +516,7 @@ fn run_udp_discovery(
     // before it hears the bare beacon that older clients still need.
     let mut beacons = Vec::with_capacity(2);
     if !join_code.is_empty() {
-        beacons.push(with_code(SERVER_MESSAGE, &join_code));
+        beacons.push(with_room_tag(SERVER_MESSAGE, &join_code));
     }
     beacons.push(SERVER_MESSAGE.to_vec());
 
@@ -589,6 +592,9 @@ fn handle_student(
     // at all, so the next real frame does prove it recovered.
     let mut permission_blocked = false;
     let mut capture_failing = false;
+    // The read timeout alone resets on every packet, so a peer trickling
+    // non-identity packets could hold its slot forever. This is the hard cap.
+    let accepted_at = Instant::now();
 
     while running.load(Ordering::SeqCst) {
         let packet = match read_packet(&mut stream) {
@@ -602,6 +608,11 @@ fn handle_student(
                 break;
             }
         };
+
+        if !is_registered && accepted_at.elapsed() > HANDSHAKE_TIMEOUT {
+            eprintln!("SERVER: dropping connection {id}: no identity within the handshake limit");
+            break;
+        }
 
         match packet.packet_type {
             PacketType::Name => {
@@ -1156,22 +1167,28 @@ mod tests {
     }
 
     /// Older clients send a bare probe and must still get a bare answer;
-    /// coded probes are answered only for this room.
+    /// tagged probes are answered only for this room.
     #[test]
     fn probe_reply_keeps_old_clients_and_ignores_other_rooms() {
+        let ours = with_room_tag(DISCOVER_MESSAGE, "7GK4");
+        let theirs = with_room_tag(DISCOVER_MESSAGE, "BBBB");
         assert_eq!(
-            probe_reply(b"discover", "7GK4").as_deref(),
+            probe_reply(DISCOVER_MESSAGE, "7GK4").as_deref(),
             Some(SERVER_MESSAGE)
         );
         assert_eq!(
-            probe_reply(b"discover:7gk4", "7GK4").as_deref(),
-            Some(&b"server:7GK4"[..])
+            probe_reply(&ours, "7GK4"),
+            Some(with_room_tag(SERVER_MESSAGE, "7GK4"))
         );
-        assert_eq!(probe_reply(b"discover:BBBB", "7GK4"), None);
-        assert_eq!(probe_reply(b"server:7GK4", "7GK4"), None, "own beacon echo");
+        assert_eq!(probe_reply(&theirs, "7GK4"), None);
         assert_eq!(
-            probe_reply(b"discover:BBBB", "").as_deref(),
-            Some(&b"server:BBBB"[..]),
+            probe_reply(&with_room_tag(SERVER_MESSAGE, "7GK4"), "7GK4"),
+            None,
+            "own beacon echo"
+        );
+        assert_eq!(
+            probe_reply(&theirs, ""),
+            Some(with_room_tag(SERVER_MESSAGE, "BBBB")),
             "a room without a code answers anyone"
         );
     }
@@ -1207,6 +1224,41 @@ mod tests {
         assert!(
             held_for < HANDSHAKE_TIMEOUT + Duration::from_secs(2),
             "silent connection held a slot for {held_for:?}"
+        );
+    }
+
+    /// The handshake limit is a deadline, not a per-read timeout: trickling
+    /// non-identity packets must not keep an unregistered connection (and
+    /// its slot) alive.
+    #[test]
+    fn trickling_messages_cannot_extend_the_handshake() {
+        let port = 42_388;
+        let runtime = ServerRuntime::start(
+            String::from("Exam"),
+            String::from("Course"),
+            port.to_string(),
+            port,
+            None,
+            String::from("7GK4"),
+        );
+        thread::sleep(Duration::from_millis(200));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let started = Instant::now();
+        let mut closed_after = None;
+        while started.elapsed() < HANDSHAKE_TIMEOUT * 3 {
+            if write_packet(&mut stream, PacketType::Message, b"keepalive").is_err() {
+                closed_after = Some(started.elapsed());
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        drop(runtime);
+
+        let closed_after = closed_after.expect("unregistered connection was never dropped");
+        assert!(
+            closed_after < HANDSHAKE_TIMEOUT + Duration::from_secs(3),
+            "trickled packets held the slot for {closed_after:?}"
         );
     }
 
