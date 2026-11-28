@@ -84,10 +84,17 @@ fn sanitize(value: &str) -> String {
 }
 
 fn csv_escape(value: &str) -> String {
-    if value.contains([',', '"', '\n']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    // Names are untrusted: a leading quote stops spreadsheet apps from running
+    // a cell like `=HYPERLINK(...)` as a formula when the proctor opens it.
+    let value = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{value}")
     } else {
         value.to_string()
+    };
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value
     }
 }
 
@@ -127,6 +134,24 @@ mod tests {
     fn csv_escape_quotes_commas() {
         assert_eq!(csv_escape("Doe, Jane"), "\"Doe, Jane\"");
         assert_eq!(csv_escape("plain"), "plain");
+    }
+
+    /// Student names are untrusted. Opened in Excel/Sheets, a cell starting
+    /// with `=`, `+`, `-` or `@` runs as a formula on the proctor's machine.
+    #[test]
+    fn csv_escape_neutralises_spreadsheet_formulas() {
+        assert_eq!(csv_escape("=1+1"), "'=1+1");
+        assert_eq!(csv_escape("+1"), "'+1");
+        assert_eq!(csv_escape("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(
+            csv_escape("=HYPERLINK(\"http://x\",\"y\")"),
+            "\"'=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\""
+        );
+    }
+
+    #[test]
+    fn csv_escape_quotes_carriage_returns() {
+        assert_eq!(csv_escape("a\rb"), "\"a\rb\"");
     }
 
     #[test]

@@ -38,6 +38,13 @@ const dialogImageWrap = document.querySelector("#dialog-image-wrap");
 let columns = 1;
 let pollTimer = null;
 let latestStudents = [];
+// The server only sends frames that changed since the last poll, so the
+// latest frame per student id is kept here between polls.
+const frames = new Map();
+let lastRevision = 0;
+// Bumped on every start/stop so a poll still in flight from a previous
+// session can't repaint the grid after Stop.
+let pollSession = 0;
 
 // A dropdown value, or whatever was typed when "Other…" is chosen.
 function fieldValue(select, other) {
@@ -118,13 +125,19 @@ function visibleStudents() {
 }
 
 async function pollStatus() {
+  const session = pollSession;
   let status;
   try {
-    status = await invoke("server_status");
+    status = await invoke("server_status", { sinceRevision: lastRevision });
   } catch (error) {
     console.error("server_status failed", error);
     return;
   }
+  // Drop answers from a stopped session, or ones overtaken by a newer poll.
+  const revision = Number(status.revision);
+  if (session !== pollSession || revision < lastRevision) return;
+  lastRevision = revision;
+  cacheFrames(status.students);
 
   const heading = [status.exam_name, status.course_name].filter(Boolean).join(" : ");
   title.textContent = heading ? heading.toUpperCase() : "EXAM MONITORING";
@@ -164,6 +177,18 @@ async function pollStatus() {
 
   renderStudents();
   refreshDialog();
+}
+
+// A missing image_data_url means "unchanged", not "no frame".
+function cacheFrames(students) {
+  const present = new Set();
+  for (const student of students) {
+    present.add(student.id);
+    if (student.image_data_url) frames.set(student.id, student.image_data_url);
+  }
+  for (const id of frames.keys()) {
+    if (!present.has(id)) frames.delete(id);
+  }
 }
 
 function renderBadges(rows) {
@@ -252,7 +277,7 @@ function updateTile(entry, student, state) {
   entry.tile.classList.toggle("stale", state === "stale");
   entry.tile.classList.toggle("offline", state === "offline");
 
-  const src = student.image_data_url || null;
+  const src = frames.get(student.id) || null;
   if (src !== entry.src) {
     entry.src = src;
     if (src) {
@@ -295,12 +320,12 @@ function refreshDialog() {
 
   dialogName.textContent = student.name;
   dialogId.textContent = student.capture_blocked
-    ? "⚠ this student's screen recording permission is blocked"
+    ? "⚠ this student's screen can't be captured (permission blocked or capture failing)"
     : student.student_id.startsWith("dev:")
       ? ""
       : student.student_id;
 
-  const src = student.image_data_url || null;
+  const src = frames.get(student.id) || null;
   if (src) {
     let img = dialogImageWrap.querySelector("img");
     if (!img) {
@@ -328,11 +353,15 @@ function startPolling() {
   if (pollTimer) {
     window.clearInterval(pollTimer);
   }
+  pollSession += 1;
+  lastRevision = 0;
+  frames.clear();
   pollStatus();
   pollTimer = window.setInterval(pollStatus, 1000);
 }
 
 function stopPolling() {
+  pollSession += 1;
   if (pollTimer) {
     window.clearInterval(pollTimer);
     pollTimer = null;
@@ -398,9 +427,21 @@ form.addEventListener("submit", async (event) => {
 });
 
 stopButton.addEventListener("click", async () => {
-  await invoke("stop_server");
+  try {
+    await invoke("stop_server");
+  } catch (error) {
+    // The room may still be running: stay on the live dashboard so the
+    // proctor can see that and retry, rather than pretending it stopped.
+    console.error("stop_server failed", error);
+    return;
+  }
   stopPolling();
   latestStudents = [];
+  frames.clear();
+  // A filter left over from this session would hide the next session's
+  // students behind "Waiting for students".
+  searchTerm = "";
+  searchInput.value = "";
   for (const entry of tileEls.values()) entry.tile.remove();
   tileEls.clear();
   if (dialog.open) dialog.close();

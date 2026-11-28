@@ -3,16 +3,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use exam_monitor_core::{generate_join_code, port_for_code, ServerRuntime, ServerSnapshot};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, RunEvent, State};
 
+// Commands that lock this state are `async` so they run off the main thread:
+// stop() joins workers, and server_status copies every frame each poll.
 #[derive(Default)]
 struct ServerState {
     runtime: Mutex<Option<ServerRuntime>>,
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command(async, rename_all = "camelCase")]
 fn start_server(
     app: AppHandle,
     state: State<'_, ServerState>,
@@ -54,8 +56,12 @@ fn pick_available_code() -> Result<(String, u16), String> {
         let code = generate_join_code();
         let port = port_for_code(&code);
         // Probe-and-release: the real listener binds moments later. The race
-        // window is negligible for one teacher starting one room.
-        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+        // window is negligible for one teacher starting one room. UDP is
+        // checked too: discovery needs the same port, and without it the room
+        // silently drops to beacon-only mode and answers no probes.
+        let free = TcpListener::bind(("0.0.0.0", port)).is_ok()
+            && UdpSocket::bind(("0.0.0.0", port)).is_ok();
+        if free {
             return Ok((code, port));
         }
     }
@@ -64,7 +70,7 @@ fn pick_available_code() -> Result<(String, u16), String> {
     ))
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command(async, rename_all = "camelCase")]
 fn set_clear_evidence(state: State<'_, ServerState>, enabled: bool) -> Result<(), String> {
     let runtime = state
         .runtime
@@ -78,7 +84,7 @@ fn set_clear_evidence(state: State<'_, ServerState>, enabled: bool) -> Result<()
     Ok(())
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command(async, rename_all = "camelCase")]
 fn dismiss_student(state: State<'_, ServerState>, student_id: u64) -> Result<(), String> {
     let runtime = state
         .runtime
@@ -92,7 +98,7 @@ fn dismiss_student(state: State<'_, ServerState>, student_id: u64) -> Result<(),
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_server(state: State<'_, ServerState>) -> Result<(), String> {
     let mut runtime = state
         .runtime
@@ -106,8 +112,13 @@ fn stop_server(state: State<'_, ServerState>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn server_status(state: State<'_, ServerState>) -> Result<ServerSnapshot, String> {
+/// `since_revision` is the previous snapshot's `revision`; frames unchanged
+/// since then are left out (the dashboard keeps the ones it already has).
+#[tauri::command(async, rename_all = "camelCase")]
+fn server_status(
+    state: State<'_, ServerState>,
+    since_revision: Option<u64>,
+) -> Result<ServerSnapshot, String> {
     let runtime = state
         .runtime
         .lock()
@@ -115,9 +126,10 @@ fn server_status(state: State<'_, ServerState>) -> Result<ServerSnapshot, String
 
     Ok(runtime
         .as_ref()
-        .map(ServerRuntime::snapshot)
+        .map(|runtime| runtime.snapshot_since(since_revision.unwrap_or(0)))
         .unwrap_or(ServerSnapshot {
             is_running: false,
+            revision: 0,
             exam_name: String::new(),
             course_name: String::new(),
             room_number: String::new(),
@@ -149,14 +161,21 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to run Exam Guard Server")
         .run(|app, event| {
-            // On quit, honour the clear-evidence opt-in. Tauri often hard-exits
-            // without running Drop, so we clear here before the process ends.
+            // On quit, stop the room properly. Tauri often hard-exits without
+            // running Drop, and clearing evidence while the room still runs
+            // races the logger (open events.csv, frames still being written).
+            // stop() disconnects students, joins the background workers, then
+            // honours the clear-evidence opt-in (per-student threads are not
+            // joined; clear_evidence retries briefly for their last writes).
             if let RunEvent::ExitRequested { .. } = event {
                 if let Some(state) = app.try_state::<ServerState>() {
-                    if let Ok(runtime) = state.runtime.lock() {
-                        if let Some(runtime) = runtime.as_ref() {
-                            runtime.clear_evidence();
-                        }
+                    let running = state
+                        .runtime
+                        .lock()
+                        .ok()
+                        .and_then(|mut runtime| runtime.take());
+                    if let Some(mut runtime) = running {
+                        runtime.stop();
                     }
                 }
             }

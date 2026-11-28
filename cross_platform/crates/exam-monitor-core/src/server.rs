@@ -1,8 +1,8 @@
-use crate::discovery::{discovery_targets, DISCOVER_MESSAGE, SERVER_MESSAGE};
+use crate::discovery::{code_in, discovery_targets, with_code, DISCOVER_MESSAGE, SERVER_MESSAGE};
 use crate::logging::SessionLogger;
 use crate::protocol::{
-    parse_identity, read_packet, write_packet, PacketType, CLIENT_NO_SCREEN_PERMISSION,
-    DEVICE_ID_PREFIX, REJECT_WRONG_CODE,
+    parse_identity, read_packet, write_packet, PacketType, CLIENT_CAPTURE_FAILED,
+    CLIENT_NO_SCREEN_PERMISSION, DEVICE_ID_PREFIX, REJECT_WRONG_CODE,
 };
 use base64::{engine::general_purpose, Engine};
 use serde::Serialize;
@@ -10,20 +10,28 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Drop a connection that sends nothing for this long (frames arrive every
-/// 200ms, so this also reaps clients whose laptop slept or lost Wi-Fi
-/// without a TCP reset).
+/// Drop a connection that sends nothing for this long (clients send a frame,
+/// or a capture-failed keepalive, every 500ms, so this also reaps clients
+/// whose laptop slept or lost Wi-Fi without a TCP reset).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A new connection must identify itself within this long. Clients send
+/// their identity immediately, so only scanners and stuck sockets hit it,
+/// and they no longer hold one of the MAX_CONNECTIONS slots for 30s.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cap concurrent connections so a flood cannot exhaust threads/memory.
 const MAX_CONNECTIONS: usize = 64;
 /// How often the evidence logger saves each connected student's latest frame.
 const EVIDENCE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Process-wide frame counter. Only its monotonicity matters, so one counter
+/// shared by every room is fine.
+static FRAME_REVISION: AtomicU64 = AtomicU64::new(0);
 
 type Connections = Arc<Mutex<HashMap<u64, TcpStream>>>;
 type Diagnostics = Arc<Mutex<RoomDiagnostics>>;
@@ -72,11 +80,17 @@ pub struct StudentSnapshot {
     /// The student's OS refused screen capture, so their frames show a bare
     /// desktop. Without this flag they look perfectly monitored.
     pub capture_blocked: bool,
+    /// Revision of `image_data_url`; internal bookkeeping for `snapshot_since`.
+    #[serde(skip)]
+    pub frame_rev: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ServerSnapshot {
     pub is_running: bool,
+    /// Frame revision this snapshot is complete up to. Passing it back as
+    /// `since_revision` on the next poll skips frames the caller already has.
+    pub revision: u64,
     pub exam_name: String,
     pub course_name: String,
     pub room_number: String,
@@ -165,7 +179,8 @@ impl ServerRuntime {
         let broadcast_worker = {
             let running = Arc::clone(&running);
             let diagnostics = Arc::clone(&diagnostics);
-            thread::spawn(move || run_udp_discovery(port, running, diagnostics))
+            let join_code = join_code.clone();
+            thread::spawn(move || run_udp_discovery(port, running, diagnostics, join_code))
         };
 
         let mut workers = vec![accept_worker, broadcast_worker];
@@ -261,16 +276,38 @@ impl ServerRuntime {
     }
 
     pub fn snapshot(&self) -> ServerSnapshot {
+        self.snapshot_since(0)
+    }
+
+    /// Like [`snapshot`](Self::snapshot), but leaves out frames that have not
+    /// changed since `since_revision` (a previous snapshot's `revision`).
+    /// The dashboard polls every second, and re-sending every frame cost
+    /// ~8MB/s at 64 students; a missing `image_data_url` here means "keep the
+    /// frame you have", not "no frame".
+    pub fn snapshot_since(&self, since_revision: u64) -> ServerSnapshot {
+        // A counter, not the wall clock: a clock stepped backwards (NTP, a
+        // proctor fixing the time) would otherwise hide frames and make the
+        // dashboard reject every snapshot as out of date. Revisions are bumped
+        // under the students lock and read under it here, so every frame at
+        // or below `revision` is in this snapshot and the next poll sends the rest.
+        let (revision, students) = self
+            .students
+            .lock()
+            .map(|students| {
+                let view = students
+                    .iter()
+                    .map(|student| student_view(student, since_revision))
+                    .collect();
+                (FRAME_REVISION.load(Ordering::SeqCst), view)
+            })
+            .unwrap_or_default();
         ServerSnapshot {
             is_running: self.running.load(Ordering::SeqCst),
+            revision,
             exam_name: self.exam_name.clone(),
             course_name: self.course_name.clone(),
             room_number: self.room_number.clone(),
-            students: self
-                .students
-                .lock()
-                .map(|students| students.clone())
-                .unwrap_or_default(),
+            students,
             log_dir: self.log_dir.clone(),
             join_code: self.join_code.clone(),
             port: self.port,
@@ -376,8 +413,9 @@ fn run_tcp_listener(
                     eprintln!("SERVER: failed to set connection {id} blocking mode: {error}");
                     continue;
                 }
-                // Idle sockets get reaped instead of blocking a thread forever.
-                let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
+                // Unidentified sockets get a short leash; handle_student
+                // extends it to IDLE_TIMEOUT once the student registers.
+                let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
 
                 if let (Ok(clone), Ok(mut map)) = (stream.try_clone(), connections.lock()) {
                     map.insert(id, clone);
@@ -413,7 +451,31 @@ fn run_tcp_listener(
     }
 }
 
-fn run_udp_discovery(port: u16, running: Arc<AtomicBool>, diagnostics: Diagnostics) {
+/// What to answer a discovery datagram with, if anything.
+///
+/// A bare `discover` comes from an older client and gets a bare `server`. A
+/// coded probe is answered only when it names this room, so students of
+/// another room that hashed to the same port never lock onto this one. A room
+/// without a code (tests, legacy) answers any coded probe.
+fn probe_reply(datagram: &[u8], join_code: &str) -> Option<Vec<u8>> {
+    if datagram == DISCOVER_MESSAGE {
+        return Some(SERVER_MESSAGE.to_vec());
+    }
+    let asked = code_in(datagram, DISCOVER_MESSAGE)?;
+    if join_code.is_empty() {
+        return Some(with_code(SERVER_MESSAGE, &String::from_utf8_lossy(asked)));
+    }
+    asked
+        .eq_ignore_ascii_case(join_code.as_bytes())
+        .then(|| with_code(SERVER_MESSAGE, join_code))
+}
+
+fn run_udp_discovery(
+    port: u16,
+    running: Arc<AtomicBool>,
+    diagnostics: Diagnostics,
+    join_code: String,
+) {
     // Bind to the room port so client "discover" probes reach us. Fall back to
     // an ephemeral port (beacon-only mode) if the room port is taken.
     let socket = match UdpSocket::bind(("0.0.0.0", port)) {
@@ -447,6 +509,14 @@ fn run_udp_discovery(port: u16, running: Arc<AtomicBool>, diagnostics: Diagnosti
     targets.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     eprintln!("SERVER: announcing room {port} to {targets:?}");
 
+    // The coded beacon goes first so a new client learns which room this is
+    // before it hears the bare beacon that older clients still need.
+    let mut beacons = Vec::with_capacity(2);
+    if !join_code.is_empty() {
+        beacons.push(with_code(SERVER_MESSAGE, &join_code));
+    }
+    beacons.push(SERVER_MESSAGE.to_vec());
+
     let mut buffer = [0_u8; 64];
     let mut last_beacon: Option<Instant> = None;
     let mut beacon_error_logged = false;
@@ -457,11 +527,13 @@ fn run_udp_discovery(port: u16, running: Arc<AtomicBool>, diagnostics: Diagnosti
             .unwrap_or(true);
 
         if beacon_due {
-            for target in &targets {
-                if let Err(error) = socket.send_to(SERVER_MESSAGE, target) {
-                    if !beacon_error_logged {
-                        eprintln!("SERVER: beacon to {target} failed: {error}");
-                        beacon_error_logged = true;
+            for beacon in &beacons {
+                for target in &targets {
+                    if let Err(error) = socket.send_to(beacon, target) {
+                        if !beacon_error_logged {
+                            eprintln!("SERVER: beacon to {target} failed: {error}");
+                            beacon_error_logged = true;
+                        }
                     }
                 }
             }
@@ -469,18 +541,21 @@ fn run_udp_discovery(port: u16, running: Arc<AtomicBool>, diagnostics: Diagnosti
         }
 
         match socket.recv_from(&mut buffer) {
-            Ok((count, source)) if &buffer[..count] == DISCOVER_MESSAGE => {
+            Ok((count, source)) => {
+                let Some(reply) = probe_reply(&buffer[..count], &join_code) else {
+                    // Our own beacon echo, or a probe for another room.
+                    continue;
+                };
                 eprintln!("SERVER: discovery probe from {source}");
                 // Remember who is looking; if they never reach TCP, something
                 // between us is blocking the connection.
                 if let Ok(mut diag) = diagnostics.lock() {
                     diag.probed.insert(source.ip(), Instant::now());
                 }
-                if let Err(error) = socket.send_to(SERVER_MESSAGE, source) {
+                if let Err(error) = socket.send_to(&reply, source) {
                     eprintln!("SERVER: failed to answer probe from {source}: {error}");
                 }
             }
-            Ok(_) => {}
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::TimedOut => {}
@@ -509,6 +584,11 @@ fn handle_student(
     let mut is_registered = false;
     let mut received_frames = 0_u64;
     let mut identity = (String::from("Unknown"), String::new());
+    // A denied permission is sticky: macOS still hands over (wallpaper-only)
+    // frames, so a frame proves nothing. A capture *failure* sends no frames
+    // at all, so the next real frame does prove it recovered.
+    let mut permission_blocked = false;
+    let mut capture_failing = false;
 
     while running.load(Ordering::SeqCst) {
         let packet = match read_packet(&mut stream) {
@@ -548,7 +628,7 @@ fn handle_student(
                     drop_tombstones(&students, &identity_key, id);
                 }
                 identity = (name.clone(), student_id.clone());
-                upsert_student(&students, id, |student| {
+                upsert_student(&students, &running, id, |student| {
                     // Keep the "Unknown" seed rather than blanking the tile if
                     // a client sends no name at all.
                     if !name.is_empty() {
@@ -558,6 +638,7 @@ fn handle_student(
                     student.last_update_ms = now_ms();
                 });
                 if !is_registered {
+                    let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
                     if let Some(logger) = &logger {
                         logger.event("connect", &identity.0, &identity.1);
                     }
@@ -573,9 +654,10 @@ fn handle_student(
                         eprintln!("SERVER: rejecting connection {id}: frame before join code");
                         break;
                     }
-                    upsert_student(&students, id, |student| {
+                    upsert_student(&students, &running, id, |student| {
                         student.last_update_ms = now_ms();
                     });
+                    let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
                     is_registered = true;
                     eprintln!("SERVER: connection {id} sent a frame before identity");
                 }
@@ -583,9 +665,14 @@ fn handle_student(
                 received_frames += 1;
                 let encoded = general_purpose::STANDARD.encode(packet.payload);
                 let image_data_url = format!("data:image/jpeg;base64,{encoded}");
+                let capture_recovered = std::mem::take(&mut capture_failing) && !permission_blocked;
                 update_student(&students, id, |student| {
                     student.image_data_url = Some(image_data_url);
+                    student.frame_rev = FRAME_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
                     student.last_update_ms = now_ms();
+                    if capture_recovered {
+                        student.capture_blocked = false;
+                    }
                 });
 
                 if received_frames == 1 || received_frames % 20 == 0 {
@@ -593,8 +680,20 @@ fn handle_student(
                 }
             }
             PacketType::Message => {
-                if packet.payload == CLIENT_NO_SCREEN_PERMISSION.as_bytes() {
+                let payload = packet.payload.as_slice();
+                if payload == CLIENT_NO_SCREEN_PERMISSION.as_bytes() {
                     eprintln!("SERVER: connection {id} reports blocked screen capture");
+                    permission_blocked = true;
+                    update_student(&students, id, |student| {
+                        student.capture_blocked = true;
+                    });
+                } else if payload == CLIENT_CAPTURE_FAILED.as_bytes()
+                    && is_registered
+                    && !capture_failing
+                {
+                    // Repeats every half second as a keepalive; flag it once.
+                    eprintln!("SERVER: connection {id} reports screen capture failing");
+                    capture_failing = true;
                     update_student(&students, id, |student| {
                         student.capture_blocked = true;
                     });
@@ -643,6 +742,17 @@ fn evidence_label(name: &str, student_id: &str) -> String {
     }
 }
 
+/// Filename label for one student's evidence frames. Prefers a stable,
+/// human-meaningful name (a generated device id dedups well but reads
+/// terribly), suffixed with the connection id because names are not unique
+/// and every student in a burst is saved in the same second.
+fn evidence_file_label(student: &StudentSnapshot) -> String {
+    match evidence_label(&student.name, &student.student_id) {
+        label if !label.is_empty() => format!("{label}_{}", student.id),
+        _ => format!("id{}", student.id),
+    }
+}
+
 /// Remove offline tombstones matching `key` other than the live connection
 /// `keep_id`, so a reconnecting student collapses back to a single tile.
 fn drop_tombstones(students: &Arc<Mutex<Vec<StudentSnapshot>>>, key: &str, keep_id: u64) {
@@ -667,13 +777,42 @@ fn update_student(
     }
 }
 
+/// A copy of `student` for the dashboard, carrying the frame only if it
+/// changed after `since_revision` (cloning a frame is the expensive part).
+fn student_view(student: &StudentSnapshot, since_revision: u64) -> StudentSnapshot {
+    let frame_is_new = student.frame_rev > since_revision;
+    StudentSnapshot {
+        id: student.id,
+        name: student.name.clone(),
+        student_id: student.student_id.clone(),
+        image_data_url: student
+            .image_data_url
+            .as_ref()
+            .filter(|_| frame_is_new)
+            .cloned(),
+        connected_at_ms: student.connected_at_ms,
+        last_update_ms: student.last_update_ms,
+        connected: student.connected,
+        disconnected_at_ms: student.disconnected_at_ms,
+        capture_blocked: student.capture_blocked,
+        frame_rev: student.frame_rev,
+    }
+}
+
 fn upsert_student(
     students: &Arc<Mutex<Vec<StudentSnapshot>>>,
+    running: &AtomicBool,
     id: u64,
     update: impl FnOnce(&mut StudentSnapshot),
 ) {
     if let Ok(mut students) = students.lock() {
-        if students.iter().all(|student| student.id != id) {
+        let is_new = students.iter().all(|student| student.id != id);
+        // stop() flips `running` before clearing the list, so checking it
+        // under the lock stops a late handler from re-adding a ghost tile.
+        if is_new && !running.load(Ordering::SeqCst) {
+            return;
+        }
+        if is_new {
             let now = now_ms();
             students.push(StudentSnapshot {
                 id,
@@ -685,6 +824,7 @@ fn upsert_student(
                 connected: true,
                 disconnected_at_ms: None,
                 capture_blocked: false,
+                frame_rev: 0,
             });
         }
 
@@ -724,17 +864,10 @@ fn run_evidence_logger(
                         .iter()
                         .filter(|student| student.connected)
                         .filter_map(|student| {
-                            // Prefer a stable, human-meaningful filename. A
-                            // generated device id dedups well but reads
-                            // terribly, so the name wins for filenames.
-                            let label = match evidence_label(&student.name, &student.student_id) {
-                                label if !label.is_empty() => label,
-                                _ => format!("id{}", student.id),
-                            };
                             student
                                 .image_data_url
                                 .clone()
-                                .map(|data_url| (label, data_url))
+                                .map(|data_url| (evidence_file_label(student), data_url))
                         })
                         .collect()
                 })
@@ -949,6 +1082,183 @@ mod tests {
         assert_eq!(evidence_label("Ada", ""), "Ada");
         // ...but dedup still keys on the device id, which is the whole point.
         assert_eq!(identity_key("Ada", "dev:abc123"), "dev:abc123");
+    }
+
+    /// Every frame of one evidence burst lands in the same second, so two
+    /// students sharing a name used to write the same file and one student's
+    /// evidence was silently overwritten.
+    #[test]
+    fn same_named_students_get_distinct_evidence_files() {
+        let student = |id, student_id: &str| StudentSnapshot {
+            id,
+            name: String::from("Ada"),
+            student_id: String::from(student_id),
+            image_data_url: None,
+            connected_at_ms: 0,
+            last_update_ms: 0,
+            connected: true,
+            disconnected_at_ms: None,
+            capture_blocked: false,
+            frame_rev: 0,
+        };
+        let first = evidence_file_label(&student(1, "dev:aaaa"));
+        let second = evidence_file_label(&student(2, "dev:bbbb"));
+        assert_ne!(first, second, "evidence files would overwrite each other");
+        assert!(
+            first.starts_with("Ada"),
+            "label should stay readable: {first}"
+        );
+    }
+
+    /// A client whose capture keeps failing sends a keepalive instead of a
+    /// frame. The tile should say why it is blank, and recover once frames
+    /// flow again.
+    #[test]
+    fn capture_failure_flags_the_tile_until_frames_resume() {
+        let port = 42_374;
+        let runtime = ServerRuntime::start(
+            String::from("Exam"),
+            String::from("Course"),
+            port.to_string(),
+            port,
+            None,
+            String::new(),
+        );
+        thread::sleep(Duration::from_millis(200));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write_packet(
+            &mut stream,
+            PacketType::Name,
+            &identity_payload("", "Ada", "S-1"),
+        )
+        .unwrap();
+        write_packet(
+            &mut stream,
+            PacketType::Message,
+            CLIENT_CAPTURE_FAILED.as_bytes(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let students = runtime.snapshot().students;
+        assert!(students[0].connected);
+        assert!(
+            students[0].capture_blocked,
+            "failing capture must be flagged"
+        );
+
+        write_packet(&mut stream, PacketType::Picture, b"frame").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !runtime.snapshot().students[0].capture_blocked,
+            "flag should clear once frames resume"
+        );
+    }
+
+    /// Older clients send a bare probe and must still get a bare answer;
+    /// coded probes are answered only for this room.
+    #[test]
+    fn probe_reply_keeps_old_clients_and_ignores_other_rooms() {
+        assert_eq!(
+            probe_reply(b"discover", "7GK4").as_deref(),
+            Some(SERVER_MESSAGE)
+        );
+        assert_eq!(
+            probe_reply(b"discover:7gk4", "7GK4").as_deref(),
+            Some(&b"server:7GK4"[..])
+        );
+        assert_eq!(probe_reply(b"discover:BBBB", "7GK4"), None);
+        assert_eq!(probe_reply(b"server:7GK4", "7GK4"), None, "own beacon echo");
+        assert_eq!(
+            probe_reply(b"discover:BBBB", "").as_deref(),
+            Some(&b"server:BBBB"[..]),
+            "a room without a code answers anyone"
+        );
+    }
+
+    /// A connection that never identifies itself (port scanner, stuck
+    /// client) must not hold one of the 64 slots for the full idle timeout.
+    #[test]
+    fn silent_connection_is_dropped_before_the_idle_timeout() {
+        let port = 42_380;
+        let runtime = ServerRuntime::start(
+            String::from("Exam"),
+            String::from("Course"),
+            port.to_string(),
+            port,
+            None,
+            String::from("7GK4"),
+        );
+        thread::sleep(Duration::from_millis(200));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(IDLE_TIMEOUT)).unwrap();
+        let started = Instant::now();
+        let mut buffer = [0_u8; 8];
+        use std::io::Read;
+        let result = stream.read(&mut buffer);
+        let held_for = started.elapsed();
+        drop(runtime);
+
+        assert!(
+            matches!(result, Ok(0) | Err(_)),
+            "socket still open: {result:?}"
+        );
+        assert!(
+            held_for < HANDSHAKE_TIMEOUT + Duration::from_secs(2),
+            "silent connection held a slot for {held_for:?}"
+        );
+    }
+
+    /// A handler that reads an identity just as the room stops must not
+    /// re-add the student after stop() cleared the list.
+    #[test]
+    fn upsert_after_stop_does_not_resurrect_a_student() {
+        let students = Arc::new(Mutex::new(Vec::new()));
+        let running = AtomicBool::new(false);
+        upsert_student(&students, &running, 1, |_| {});
+        assert!(students.lock().map(|s| s.is_empty()).unwrap_or(false));
+    }
+
+    /// The dashboard polls every second; re-sending every unchanged frame
+    /// cost ~8MB/s at 64 students. Only new frames should travel.
+    #[test]
+    fn snapshot_since_sends_only_frames_that_changed() {
+        let port = 42_382;
+        let runtime = ServerRuntime::start(
+            String::from("Exam"),
+            String::from("Course"),
+            port.to_string(),
+            port,
+            None,
+            String::new(),
+        );
+        thread::sleep(Duration::from_millis(200));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write_packet(
+            &mut stream,
+            PacketType::Name,
+            &identity_payload("", "Ada", "S-1"),
+        )
+        .unwrap();
+        write_packet(&mut stream, PacketType::Picture, b"frame-1").unwrap();
+        thread::sleep(Duration::from_millis(200));
+
+        let first = runtime.snapshot_since(0);
+        assert!(first.students[0].image_data_url.is_some());
+
+        let unchanged = runtime.snapshot_since(first.revision);
+        assert_eq!(unchanged.students.len(), 1, "student must still be listed");
+        assert!(
+            unchanged.students[0].image_data_url.is_none(),
+            "an unchanged frame must not be re-sent"
+        );
+
+        write_packet(&mut stream, PacketType::Picture, b"frame-2").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let changed = runtime.snapshot_since(unchanged.revision);
+        assert!(changed.students[0].image_data_url.is_some());
     }
 
     #[test]

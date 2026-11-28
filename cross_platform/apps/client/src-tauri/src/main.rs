@@ -45,12 +45,15 @@ fn device_id(app: &AppHandle) -> String {
     format!("{DEVICE_ID_PREFIX}{id}")
 }
 
+// Commands that lock this state are `async` so they run off the main thread:
+// stop() joins a worker that can sit in a multi-second network timeout, and
+// a sync command would freeze the window for that long.
 #[derive(Default)]
 struct ClientState {
     runtime: Mutex<Option<ClientRuntime>>,
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command(async, rename_all = "camelCase")]
 fn start_client(
     app: AppHandle,
     state: State<'_, ClientState>,
@@ -103,7 +106,7 @@ fn parse_server_ip(value: Option<&str>) -> Result<Option<IpAddr>, String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_client(state: State<'_, ClientState>) -> Result<(), String> {
     let mut runtime = state
         .runtime
@@ -117,7 +120,7 @@ fn stop_client(state: State<'_, ClientState>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn client_status(state: State<'_, ClientState>) -> Result<ClientSnapshot, String> {
     let runtime = state
         .runtime

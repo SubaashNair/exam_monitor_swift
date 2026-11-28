@@ -34,7 +34,18 @@ function setScreen(screen) {
 }
 
 async function pollStatus() {
-  const status = await invoke("client_status");
+  let status;
+  try {
+    status = await invoke("client_status");
+  } catch (error) {
+    // Don't leave a stale "Connected" on screen when status is unknown.
+    console.error("client_status failed", error);
+    statusMessage.textContent = "Status unavailable, restart the app if this persists.";
+    connectionLabel.textContent = "Unknown";
+    statusDot.classList.remove("connected");
+    statusDot.classList.add("waiting");
+    return;
+  }
   statusMessage.textContent = status.status;
   connectionLabel.textContent = status.is_connected ? "Connected" : "Not connected";
   statusDot.classList.toggle("connected", status.is_connected);
@@ -88,7 +99,14 @@ form.addEventListener("submit", async (event) => {
 });
 
 stopButton.addEventListener("click", async () => {
-  await invoke("stop_client");
+  try {
+    await invoke("stop_client");
+  } catch (error) {
+    // Sharing may still be running; say so instead of showing the join form.
+    console.error("stop_client failed", error);
+    statusMessage.textContent = `Could not stop sharing: ${error}`;
+    return;
+  }
   stopPolling();
   setScreen("join");
 });

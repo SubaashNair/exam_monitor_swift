@@ -12,6 +12,11 @@ pub const REJECT_WRONG_CODE: &str = "WRONG_CODE";
 /// proctor is really watching an empty desktop.
 pub const CLIENT_NO_SCREEN_PERMISSION: &str = "NO_SCREEN_PERMISSION";
 
+/// Sent by the client in place of a frame while screen capture keeps failing.
+/// It doubles as a keepalive: without it the server reaps the silent socket
+/// as idle and the student flickers between offline and online every 30s.
+pub const CLIENT_CAPTURE_FAILED: &str = "CAPTURE_FAILED";
+
 /// Prefix marking a generated per-install device id rather than a real
 /// student ID, so the server can dedup on it without displaying it.
 pub const DEVICE_ID_PREFIX: &str = "dev:";
