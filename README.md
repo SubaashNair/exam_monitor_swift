@@ -68,7 +68,7 @@ Download the right asset for each machine from the
 
 - **Windows (managed lab):** `Exam.Guard.*_x64_en-US.msi`
 - **Windows (personal laptop):** `Exam.Guard.*_x64-setup.exe`
-- **macOS (Apple Silicon):** `Exam-Guard-*-macOS-ARM64.zip`
+- **macOS (Apple Silicon and Intel):** `Exam-Guard-*-macOS-Universal.zip`
 - **Linux:** `.deb`, `.rpm`, or `.AppImage`
 
 The server app is macOS/Windows/Linux; students install the **client**, the
