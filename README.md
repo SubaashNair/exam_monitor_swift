@@ -68,8 +68,13 @@ Download the right asset for each machine from the
 
 - **Windows (managed lab):** `Exam.Guard.*_x64_en-US.msi`
 - **Windows (personal laptop):** `Exam.Guard.*_x64-setup.exe`
+- **Windows (portable, no install, e.g. from a USB stick):**
+  `exam-monitor-*-windows-X64-portable.exe` (needs the WebView2 runtime,
+  already present on Windows 10/11)
 - **macOS (Apple Silicon and Intel):** `Exam-Guard-*-macOS-Universal.zip`
-- **Linux:** `.deb`, `.rpm`, or `.AppImage`
+- **Linux:** `.deb`, `.rpm`, or `.AppImage` (the AppImage is the
+  self-contained portable option; `exam-monitor-*-linux-X64-portable` is the
+  bare binary and needs WebKitGTK installed)
 
 The server app is macOS/Windows/Linux; students install the **client**, the
 proctor installs the **server**. All machines must be on the same local network.

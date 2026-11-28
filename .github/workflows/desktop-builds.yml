@@ -134,8 +134,8 @@ jobs:
         run: |
           mkdir -p release-assets
           find cross_platform/target/release/bundle -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) -exec cp {} release-assets/ \;
-          cp cross_platform/target/release/exam-monitor-server "release-assets/exam-monitor-server-linux-${{ runner.arch }}"
-          cp cross_platform/target/release/exam-monitor-client "release-assets/exam-monitor-client-linux-${{ runner.arch }}"
+          cp cross_platform/target/release/exam-monitor-server "release-assets/exam-monitor-server-linux-${{ runner.arch }}-portable"
+          cp cross_platform/target/release/exam-monitor-client "release-assets/exam-monitor-client-linux-${{ runner.arch }}-portable"
 
       - name: Prepare Windows release assets
         if: runner.os == 'Windows'
@@ -143,8 +143,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Get-ChildItem -Path cross_platform/target/release/bundle -Recurse -File -Include *.msi,*.exe | Copy-Item -Destination release-assets
-          Copy-Item cross_platform/target/release/exam-monitor-server.exe "release-assets/exam-monitor-server-windows-${{ runner.arch }}.exe"
-          Copy-Item cross_platform/target/release/exam-monitor-client.exe "release-assets/exam-monitor-client-windows-${{ runner.arch }}.exe"
+          Copy-Item cross_platform/target/release/exam-monitor-server.exe "release-assets/exam-monitor-server-windows-${{ runner.arch }}-portable.exe"
+          Copy-Item cross_platform/target/release/exam-monitor-client.exe "release-assets/exam-monitor-client-windows-${{ runner.arch }}-portable.exe"
 
       - name: Upload desktop bundles
         uses: actions/upload-artifact@v4
@@ -175,3 +175,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/**
+          # List the merged PRs and commits since the previous tag.
+          generate_release_notes: true
