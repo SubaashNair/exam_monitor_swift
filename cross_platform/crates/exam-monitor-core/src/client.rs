@@ -1,5 +1,7 @@
 use crate::capture::{capture_primary_screen_jpeg, screen_capture_permitted};
-use crate::discovery::{code_in, discovery_targets, with_code, DISCOVER_MESSAGE, SERVER_MESSAGE};
+use crate::discovery::{
+    discovery_targets, room_tag, tag_in, with_room_tag, DISCOVER_MESSAGE, SERVER_MESSAGE,
+};
 use crate::protocol::{
     identity_payload, read_packet, write_packet, PacketType, CLIENT_CAPTURE_FAILED,
     CLIENT_NO_SCREEN_PERMISSION, REJECT_WRONG_CODE,
@@ -292,9 +294,9 @@ fn stream_frames(
 /// What a searching client heard.
 #[derive(Debug, PartialEq)]
 enum Heard {
-    /// A server announcing the class code we are looking for.
+    /// A server announcing the room tag of the code we are looking for.
     OurRoom,
-    /// A server announcing a different code that maps to the same port.
+    /// A server announcing another room that maps to the same port.
     OtherRoom,
     /// A bare `server`: an older server, or a new one's beacon for older clients.
     BareServer,
@@ -306,8 +308,8 @@ fn classify(datagram: &[u8], code: &str) -> Heard {
     if datagram == SERVER_MESSAGE {
         return Heard::BareServer;
     }
-    match code_in(datagram, SERVER_MESSAGE) {
-        Some(theirs) if code.is_empty() || theirs.eq_ignore_ascii_case(code.trim().as_bytes()) => {
+    match tag_in(datagram, SERVER_MESSAGE) {
+        Some(theirs) if code.trim().is_empty() || theirs == room_tag(code).as_bytes() => {
             Heard::OurRoom
         }
         Some(_) => Heard::OtherRoom,
@@ -353,7 +355,7 @@ fn discover_server(port: u16, code: &str, running: &Arc<AtomicBool>) -> Option<I
     let probe = if code.trim().is_empty() {
         DISCOVER_MESSAGE.to_vec()
     } else {
-        with_code(DISCOVER_MESSAGE, code)
+        with_room_tag(DISCOVER_MESSAGE, code)
     };
     // Machines that announced a different code. Their bare beacons (sent for
     // older clients) must not be mistaken for an older server of ours.
@@ -480,11 +482,18 @@ mod tests {
 
     #[test]
     fn classify_tells_rooms_apart_and_still_accepts_older_servers() {
-        assert_eq!(classify(b"server:7gk4", "7GK4"), Heard::OurRoom);
-        assert_eq!(classify(b"server:BBBB", "7GK4"), Heard::OtherRoom);
-        assert_eq!(classify(b"server", "7GK4"), Heard::BareServer);
-        assert_eq!(classify(b"discover:7GK4", "7GK4"), Heard::Noise);
-        assert_eq!(classify(b"server:ANY", ""), Heard::OurRoom);
+        let ours = with_room_tag(SERVER_MESSAGE, "7GK4");
+        assert_eq!(classify(&ours, "7gk4"), Heard::OurRoom);
+        assert_eq!(
+            classify(&with_room_tag(SERVER_MESSAGE, "BBBB"), "7GK4"),
+            Heard::OtherRoom
+        );
+        assert_eq!(classify(SERVER_MESSAGE, "7GK4"), Heard::BareServer);
+        assert_eq!(
+            classify(&with_room_tag(DISCOVER_MESSAGE, "7GK4"), "7GK4"),
+            Heard::Noise
+        );
+        assert_eq!(classify(&ours, ""), Heard::OurRoom);
     }
 
     /// An older server only ever says a bare `server`. It must still be
