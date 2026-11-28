@@ -35,7 +35,16 @@ const EVIDENCE_INTERVAL: Duration = Duration::from_secs(60);
 /// shared by every room is fine.
 static FRAME_REVISION: AtomicU64 = AtomicU64::new(0);
 
-type Connections = Arc<Mutex<HashMap<u64, TcpStream>>>;
+/// A live socket, plus the time by which it must identify itself.
+struct TrackedConnection {
+    stream: TcpStream,
+    /// Set until the peer registers. The accept loop shuts the socket down
+    /// once this passes: a deadline checked inside the handler would never
+    /// fire while a trickled packet keeps a single read blocked.
+    handshake_deadline: Option<Instant>,
+}
+
+type Connections = Arc<Mutex<HashMap<u64, TrackedConnection>>>;
 type Diagnostics = Arc<Mutex<RoomDiagnostics>>;
 
 /// A device is treated as "still trying" for this long after its last probe.
@@ -260,8 +269,8 @@ impl ServerRuntime {
         // Shut down every student socket so their handler threads unblock
         // and students see a clean disconnect instead of a silent orphan.
         if let Ok(connections) = self.connections.lock() {
-            for stream in connections.values() {
-                let _ = stream.shutdown(Shutdown::Both);
+            for connection in connections.values() {
+                let _ = connection.stream.shutdown(Shutdown::Both);
             }
         }
 
@@ -392,6 +401,7 @@ fn run_tcp_listener(
     let mut next_id = 1_u64;
 
     while running.load(Ordering::SeqCst) {
+        reap_expired_handshakes(&connections);
         match listener.accept() {
             Ok((stream, peer_addr)) => {
                 let at_capacity = connections
@@ -420,7 +430,13 @@ fn run_tcp_listener(
                 let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
 
                 if let (Ok(clone), Ok(mut map)) = (stream.try_clone(), connections.lock()) {
-                    map.insert(id, clone);
+                    map.insert(
+                        id,
+                        TrackedConnection {
+                            stream: clone,
+                            handshake_deadline: Some(Instant::now() + HANDSHAKE_TIMEOUT),
+                        },
+                    );
                 }
 
                 let running = Arc::clone(&running);
@@ -592,9 +608,6 @@ fn handle_student(
     // at all, so the next real frame does prove it recovered.
     let mut permission_blocked = false;
     let mut capture_failing = false;
-    // The read timeout alone resets on every packet, so a peer trickling
-    // non-identity packets could hold its slot forever. This is the hard cap.
-    let accepted_at = Instant::now();
 
     while running.load(Ordering::SeqCst) {
         let packet = match read_packet(&mut stream) {
@@ -608,11 +621,6 @@ fn handle_student(
                 break;
             }
         };
-
-        if !is_registered && accepted_at.elapsed() > HANDSHAKE_TIMEOUT {
-            eprintln!("SERVER: dropping connection {id}: no identity within the handshake limit");
-            break;
-        }
 
         match packet.packet_type {
             PacketType::Name => {
@@ -650,6 +658,7 @@ fn handle_student(
                 });
                 if !is_registered {
                     let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
+                    mark_registered(&connections, id);
                     if let Some(logger) = &logger {
                         logger.event("connect", &identity.0, &identity.1);
                     }
@@ -669,6 +678,7 @@ fn handle_student(
                         student.last_update_ms = now_ms();
                     });
                     let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
+                    mark_registered(&connections, id);
                     is_registered = true;
                     eprintln!("SERVER: connection {id} sent a frame before identity");
                 }
@@ -773,6 +783,35 @@ fn drop_tombstones(students: &Arc<Mutex<Vec<StudentSnapshot>>>, key: &str, keep_
                 || student.connected
                 || identity_key(&student.name, &student.student_id) != key
         });
+    }
+}
+
+/// Shut down sockets that missed their handshake deadline. Runs on the accept
+/// loop (every ~100ms), outside any handler read, so a peer trickling bytes
+/// cannot keep a slot by never letting a read return. The handler then sees
+/// the read fail and cleans up as usual.
+fn reap_expired_handshakes(connections: &Connections) {
+    let now = Instant::now();
+    if let Ok(mut map) = connections.lock() {
+        for (id, connection) in map.iter_mut() {
+            if connection
+                .handshake_deadline
+                .is_some_and(|deadline| now >= deadline)
+            {
+                eprintln!("SERVER: dropping connection {id}: no identity in time");
+                let _ = connection.stream.shutdown(Shutdown::Both);
+                connection.handshake_deadline = None;
+            }
+        }
+    }
+}
+
+/// The peer identified itself: lift its handshake deadline.
+fn mark_registered(connections: &Connections, id: u64) {
+    if let Ok(mut map) = connections.lock() {
+        if let Some(connection) = map.get_mut(&id) {
+            connection.handshake_deadline = None;
+        }
     }
 }
 
@@ -1259,6 +1298,52 @@ mod tests {
         assert!(
             closed_after < HANDSHAKE_TIMEOUT + Duration::from_secs(3),
             "trickled packets held the slot for {closed_after:?}"
+        );
+    }
+
+    /// A peer that declares a large packet and trickles its bytes keeps a
+    /// single read alive indefinitely, so the deadline must be enforced from
+    /// outside the read, not checked after it returns.
+    #[test]
+    fn trickled_payload_cannot_extend_the_handshake() {
+        use std::io::Write;
+        let port = 42_390;
+        let runtime = ServerRuntime::start(
+            String::from("Exam"),
+            String::from("Course"),
+            port.to_string(),
+            port,
+            None,
+            String::from("7GK4"),
+        );
+        thread::sleep(Duration::from_millis(200));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // Header for a 1000-byte Message, then one payload byte at a time.
+        let mut header = b"HE".to_vec();
+        header.extend_from_slice(&1_u16.to_be_bytes());
+        header.extend_from_slice(&1_000_u32.to_be_bytes());
+        stream.write_all(&header).unwrap();
+
+        let started = Instant::now();
+        let mut closed_after = None;
+        while started.elapsed() < HANDSHAKE_TIMEOUT * 3 {
+            if stream
+                .write_all(b"x")
+                .and_then(|()| stream.flush())
+                .is_err()
+            {
+                closed_after = Some(started.elapsed());
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        drop(runtime);
+
+        let closed_after = closed_after.expect("trickled payload kept the connection open");
+        assert!(
+            closed_after < HANDSHAKE_TIMEOUT + Duration::from_secs(3),
+            "trickled payload held the slot for {closed_after:?}"
         );
     }
 
