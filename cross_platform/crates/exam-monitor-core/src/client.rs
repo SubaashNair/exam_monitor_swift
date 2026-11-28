@@ -1,8 +1,8 @@
 use crate::capture::{capture_primary_screen_jpeg, screen_capture_permitted};
-use crate::discovery::{discovery_targets, DISCOVER_MESSAGE, SERVER_MESSAGE};
+use crate::discovery::{code_in, discovery_targets, with_code, DISCOVER_MESSAGE, SERVER_MESSAGE};
 use crate::protocol::{
-    identity_payload, read_packet, write_packet, PacketType, CLIENT_NO_SCREEN_PERMISSION,
-    REJECT_WRONG_CODE,
+    identity_payload, read_packet, write_packet, PacketType, CLIENT_CAPTURE_FAILED,
+    CLIENT_NO_SCREEN_PERMISSION, REJECT_WRONG_CODE,
 };
 use serde::Serialize;
 use std::io;
@@ -13,7 +13,15 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How often a searching client re-sends its discovery probes.
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a client with a class code waits before trusting a bare `server`
+/// (an older server). New servers send a coded beacon every 2s ahead of the
+/// bare one, so within this window a different room has almost certainly
+/// identified itself, even if one coded beacon was lost on Wi-Fi.
+const BARE_SERVER_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ClientSnapshot {
@@ -54,7 +62,7 @@ impl ClientRuntime {
                     // A manually entered server IP skips network discovery.
                     let discovered = match server_ip {
                         Some(ip) => Some(ip),
-                        None => discover_server(port, &running),
+                        None => discover_server(port, &join_code, &running),
                     };
 
                     match discovered {
@@ -68,10 +76,6 @@ impl ClientRuntime {
                                     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
                                     eprintln!("CLIENT: connected to {addr}");
                                     set_status(&status, "Connected, sending identity...");
-
-                                    // A blocked screen would otherwise stream a
-                                    // wallpaper and look perfectly monitored.
-                                    let capture_ok = screen_capture_permitted();
 
                                     let identity =
                                         identity_payload(&join_code, &student_name, &student_id);
@@ -99,11 +103,23 @@ impl ClientRuntime {
                                             );
                                             eprintln!("CLIENT: rejected, wrong class code");
                                             running.store(false, Ordering::SeqCst);
-                                            break;
+                                            // Return, not break: the post-loop
+                                            // "Stopped" would erase the reason.
+                                            return;
                                         }
                                     }
 
-                                    if !capture_ok {
+                                    // A blocked screen would otherwise stream a
+                                    // wallpaper and look perfectly monitored.
+                                    // Asked only once admitted, so a wrong code
+                                    // never triggers the OS permission prompt.
+                                    let capture_ok = screen_capture_permitted();
+                                    if capture_ok {
+                                        set_status(
+                                            &status,
+                                            "Connected, waiting for first screen frame...",
+                                        );
+                                    } else {
                                         let _ = write_packet(
                                             &mut stream,
                                             PacketType::Message,
@@ -118,12 +134,14 @@ impl ClientRuntime {
                                         eprintln!("CLIENT: screen capture permission denied");
                                     }
 
-                                    set_status(
-                                        &status,
-                                        "Connected, waiting for first screen frame...",
-                                    );
                                     let stream_result = catch_unwind(AssertUnwindSafe(|| {
-                                        stream_frames(&mut stream, &running, &connected, &status)
+                                        stream_frames(
+                                            &mut stream,
+                                            &running,
+                                            &connected,
+                                            &status,
+                                            capture_ok,
+                                        )
                                     }));
 
                                     connected.store(false, Ordering::SeqCst);
@@ -207,8 +225,10 @@ fn stream_frames(
     running: &Arc<AtomicBool>,
     connected: &Arc<AtomicBool>,
     status: &Arc<Mutex<String>>,
+    capture_ok: bool,
 ) {
     let mut sent_frames = 0_u64;
+    let mut capture_failing = false;
 
     while running.load(Ordering::SeqCst) {
         // 1280px keeps the teacher's zoomed view sharp; 2fps matches what
@@ -224,8 +244,14 @@ fn stream_frames(
                 }
 
                 sent_frames += 1;
-                if !connected.swap(true, Ordering::SeqCst) {
+                let first_frame = !connected.swap(true, Ordering::SeqCst);
+                let recovered = std::mem::take(&mut capture_failing);
+                // A blocked screen still yields (wallpaper) frames; keep
+                // telling the student to grant permission instead.
+                if capture_ok && (first_frame || recovered) {
                     set_status(status, "Screen sharing is active");
+                }
+                if first_frame {
                     eprintln!("CLIENT: first screen frame sent ({} bytes)", frame.len());
                 } else if sent_frames % 20 == 0 {
                     eprintln!(
@@ -235,8 +261,27 @@ fn stream_frames(
                 }
             }
             Err(error) => {
-                set_status(status, format!("Screen capture failed: {error}"));
-                eprintln!("CLIENT: screen capture failed: {error}");
+                // The permission instruction outranks a generic failure.
+                if capture_ok {
+                    set_status(status, format!("Screen capture failed: {error}"));
+                }
+                if !capture_failing {
+                    eprintln!("CLIENT: screen capture failed: {error}");
+                }
+                capture_failing = true;
+                // Keepalive: a silent socket is reaped as idle after 30s,
+                // which made the student flicker offline/online. This also
+                // flags the tile so the teacher knows why it is blank.
+                if let Err(error) = write_packet(
+                    stream,
+                    PacketType::Message,
+                    CLIENT_CAPTURE_FAILED.as_bytes(),
+                ) {
+                    connected.store(false, Ordering::SeqCst);
+                    set_status(status, format!("Disconnected from server: {error}"));
+                    eprintln!("CLIENT: failed to send capture-failed keepalive: {error}");
+                    break;
+                }
             }
         }
 
@@ -244,7 +289,33 @@ fn stream_frames(
     }
 }
 
-fn discover_server(port: u16, running: &Arc<AtomicBool>) -> Option<IpAddr> {
+/// What a searching client heard.
+#[derive(Debug, PartialEq)]
+enum Heard {
+    /// A server announcing the class code we are looking for.
+    OurRoom,
+    /// A server announcing a different code that maps to the same port.
+    OtherRoom,
+    /// A bare `server`: an older server, or a new one's beacon for older clients.
+    BareServer,
+    /// Anything else, e.g. the echo of our own probe.
+    Noise,
+}
+
+fn classify(datagram: &[u8], code: &str) -> Heard {
+    if datagram == SERVER_MESSAGE {
+        return Heard::BareServer;
+    }
+    match code_in(datagram, SERVER_MESSAGE) {
+        Some(theirs) if code.is_empty() || theirs.eq_ignore_ascii_case(code.trim().as_bytes()) => {
+            Heard::OurRoom
+        }
+        Some(_) => Heard::OtherRoom,
+        None => Heard::Noise,
+    }
+}
+
+fn discover_server(port: u16, code: &str, running: &Arc<AtomicBool>) -> Option<IpAddr> {
     // Bind to the room port so we can hear the server's broadcast beacons.
     // Fall back to an ephemeral port (probe replies still reach us there)
     // when the room port is taken, e.g. by a server on the same machine.
@@ -276,27 +347,64 @@ fn discover_server(port: u16, running: &Arc<AtomicBool>) -> Option<IpAddr> {
     targets.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     let mut probe_error_logged = false;
     let mut buffer = [0_u8; 64];
+    let mut last_probe: Option<Instant> = None;
+    // Only a coded probe: a bare one would make every room on this port
+    // answer, which is exactly the mix-up the code is there to prevent.
+    let probe = if code.trim().is_empty() {
+        DISCOVER_MESSAGE.to_vec()
+    } else {
+        with_code(DISCOVER_MESSAGE, code)
+    };
+    // Machines that announced a different code. Their bare beacons (sent for
+    // older clients) must not be mistaken for an older server of ours.
+    // ponytail: keyed by IP; two rooms on one machine would need IP+port.
+    let mut other_rooms = std::collections::HashSet::new();
+    let search_started = Instant::now();
+    let trust_bare = |other_rooms: &std::collections::HashSet<IpAddr>, ip: IpAddr| {
+        code.trim().is_empty()
+            || (search_started.elapsed() >= BARE_SERVER_GRACE && !other_rooms.contains(&ip))
+    };
 
     // Probe roughly once per second until the server appears or the client
     // stops. Giving up and sleeping between search rounds (the old design)
     // left deaf gaps where a freshly started room went unnoticed for up to
     // 8 seconds; continuous listening caps connect latency at ~1 second.
+    //
+    // Probes are sent on a timer, never per received datagram: bound to the
+    // room port, this socket hears echoes of its own probes (loopback and
+    // looped-back broadcast). Re-probing on each echo made it spin a CPU core
+    // and fill its receive buffer with echoes, burying the server's beacons.
     while running.load(Ordering::SeqCst) {
-        for target in &targets {
-            if let Err(error) = socket.send_to(DISCOVER_MESSAGE, target) {
-                if !probe_error_logged {
-                    eprintln!("CLIENT: discovery probe to {target} failed: {error}");
-                    probe_error_logged = true;
+        let probe_due = last_probe.is_none_or(|at| at.elapsed() >= PROBE_INTERVAL);
+        if probe_due {
+            for target in &targets {
+                if let Err(error) = socket.send_to(&probe, target) {
+                    if !probe_error_logged {
+                        eprintln!("CLIENT: discovery probe to {target} failed: {error}");
+                        probe_error_logged = true;
+                    }
                 }
             }
+            last_probe = Some(Instant::now());
         }
 
         match socket.recv_from(&mut buffer) {
-            Ok((count, source)) if &buffer[..count] == SERVER_MESSAGE => {
-                eprintln!("CLIENT: discovered server at {source}");
-                return Some(source.ip());
-            }
-            Ok(_) => {}
+            Ok((count, source)) => match classify(&buffer[..count], code) {
+                Heard::OurRoom => {
+                    eprintln!("CLIENT: discovered server at {source}");
+                    return Some(source.ip());
+                }
+                Heard::BareServer if trust_bare(&other_rooms, source.ip()) => {
+                    eprintln!("CLIENT: discovered older server at {source}");
+                    return Some(source.ip());
+                }
+                Heard::OtherRoom => {
+                    if other_rooms.insert(source.ip()) {
+                        eprintln!("CLIENT: ignoring another room at {source}");
+                    }
+                }
+                Heard::BareServer | Heard::Noise => {}
+            },
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
                     || error.kind() == io::ErrorKind::TimedOut => {}
@@ -357,7 +465,7 @@ mod tests {
 
         let running = Arc::new(AtomicBool::new(true));
         let started = std::time::Instant::now();
-        let found = discover_server(port, &running);
+        let found = discover_server(port, "", &running);
         let elapsed = started.elapsed();
 
         runtime.stop();
@@ -367,6 +475,132 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "discovery took {elapsed:?}; students should not wait this long"
+        );
+    }
+
+    #[test]
+    fn classify_tells_rooms_apart_and_still_accepts_older_servers() {
+        assert_eq!(classify(b"server:7gk4", "7GK4"), Heard::OurRoom);
+        assert_eq!(classify(b"server:BBBB", "7GK4"), Heard::OtherRoom);
+        assert_eq!(classify(b"server", "7GK4"), Heard::BareServer);
+        assert_eq!(classify(b"discover:7GK4", "7GK4"), Heard::Noise);
+        assert_eq!(classify(b"server:ANY", ""), Heard::OurRoom);
+    }
+
+    /// An older server only ever says a bare `server`. It must still be
+    /// found, but not before newer rooms have had time to identify
+    /// themselves (so a lost coded beacon can't send a student to the
+    /// wrong room).
+    #[test]
+    fn older_server_is_trusted_only_after_a_grace_period() {
+        let port = 42_386;
+        let legacy = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        legacy
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let responder = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut buffer = [0_u8; 64];
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok((_, source)) = legacy.recv_from(&mut buffer) {
+                        let _ = legacy.send_to(SERVER_MESSAGE, source);
+                    }
+                }
+            })
+        };
+
+        let running = Arc::new(AtomicBool::new(true));
+        {
+            let running = Arc::clone(&running);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(10));
+                running.store(false, Ordering::SeqCst);
+            });
+        }
+        let started = std::time::Instant::now();
+        let found = discover_server(port, "AAAA", &running);
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        let _ = responder.join();
+
+        assert!(found.is_some(), "an older server must still be found");
+        assert!(
+            elapsed >= BARE_SERVER_GRACE,
+            "trusted a bare beacon after only {elapsed:?}"
+        );
+    }
+
+    /// Two rooms whose codes hash to the same port: a student of room BBBB
+    /// must not lock onto room AAAA (and then be told their correct code is
+    /// wrong), while AAAA's own students still find it.
+    #[test]
+    fn discovery_ignores_a_different_room_on_the_same_port() {
+        let port = 42_384;
+        let mut runtime = ServerRuntime::start(
+            String::from("Exam"),
+            String::from("Course"),
+            port.to_string(),
+            port,
+            None,
+            String::from("AAAA"),
+        );
+        thread::sleep(Duration::from_millis(300));
+
+        let search = |code: &'static str| {
+            let running = Arc::new(AtomicBool::new(true));
+            let watchdog = Arc::clone(&running);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(3));
+                watchdog.store(false, Ordering::SeqCst);
+            });
+            discover_server(port, code, &running)
+        };
+        let other_room = search("BBBB");
+        let own_room = search("AAAA");
+        runtime.stop();
+
+        assert!(other_room.is_none(), "BBBB student locked onto room AAAA");
+        assert!(own_room.is_some(), "AAAA student could not find its room");
+    }
+
+    /// The wrong-code explanation used to be overwritten by "Stopped" the
+    /// moment the worker exited, so the student never saw why.
+    #[test]
+    fn wrong_code_message_survives_the_worker_exiting() {
+        let port = 42_376;
+        let mut server = ServerRuntime::start(
+            String::from("Exam"),
+            String::from("Course"),
+            port.to_string(),
+            port,
+            None,
+            String::from("7GK4"),
+        );
+        thread::sleep(Duration::from_millis(200));
+
+        let mut client = ClientRuntime::start(
+            String::from("Ada"),
+            String::new(),
+            port,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            String::from("XXXX"),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while client.snapshot().is_running && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Let the worker finish whatever it does after leaving its loop.
+        thread::sleep(Duration::from_millis(200));
+        let status = client.snapshot().status;
+
+        client.stop();
+        server.stop();
+        assert!(
+            status.contains("Wrong class code"),
+            "student must be told the code is wrong, saw: {status}"
         );
     }
 
@@ -386,7 +620,7 @@ mod tests {
 
         let searcher = {
             let running = Arc::clone(&running);
-            thread::spawn(move || discover_server(port, &running))
+            thread::spawn(move || discover_server(port, "", &running))
         };
 
         // The student is already searching; the teacher starts the room late.
@@ -399,11 +633,19 @@ mod tests {
             None,
             String::new(),
         );
+        let server_started = std::time::Instant::now();
 
         let found = searcher.join().unwrap();
+        let latency = server_started.elapsed();
         runtime.stop();
         running.store(false, Ordering::SeqCst);
 
         assert!(found.is_some(), "discovery never noticed the late-started server");
+        // Beacons go out every 2s. A searcher that floods its own socket
+        // with echoed probes buries (or drops) them and takes far longer.
+        assert!(
+            latency < Duration::from_secs(5),
+            "late-started room took {latency:?} to discover"
+        );
     }
 }

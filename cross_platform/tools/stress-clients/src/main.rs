@@ -239,7 +239,7 @@ impl Config {
                 "--quality" => {
                     config.quality = value()?.parse().context("--quality must be a number")?
                 }
-                "--code" => config.code = value()?,
+                "--code" => config.code = value()?.trim().to_uppercase(),
                 "--help" | "-h" => {
                     print_usage();
                     std::process::exit(0);
@@ -264,6 +264,6 @@ impl Config {
 
 fn print_usage() {
     println!(
-        "Usage: cargo run -p stress-clients -- --host 127.0.0.1 --port 1234 --clients 20 --fps 5 --seconds 60"
+        "Usage: cargo run -p stress-clients -- --host 127.0.0.1 --code ABCD --clients 20 --fps 5 --seconds 60\n       (--port overrides the port derived from --code; --code is required for rooms that have one)"
     );
 }
