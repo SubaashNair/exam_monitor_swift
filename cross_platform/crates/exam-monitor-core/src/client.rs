@@ -503,7 +503,10 @@ mod tests {
     #[test]
     fn older_server_is_trusted_only_after_a_grace_period() {
         let port = 42_386;
-        let legacy = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        // Bound like a real server (wildcard), so the client must fall back to
+        // an ephemeral port on every OS. A loopback-only bind lets Windows
+        // route the reply to 127.0.0.1:port back into this same socket.
+        let legacy = UdpSocket::bind(("0.0.0.0", port)).unwrap();
         legacy
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
@@ -513,8 +516,11 @@ mod tests {
             thread::spawn(move || {
                 let mut buffer = [0_u8; 64];
                 while !stop.load(Ordering::SeqCst) {
-                    if let Ok((_, source)) = legacy.recv_from(&mut buffer) {
-                        let _ = legacy.send_to(SERVER_MESSAGE, source);
+                    // Like an older server: any probe gets a bare `server`.
+                    if let Ok((count, source)) = legacy.recv_from(&mut buffer) {
+                        if buffer[..count].starts_with(DISCOVER_MESSAGE) {
+                            let _ = legacy.send_to(SERVER_MESSAGE, source);
+                        }
                     }
                 }
             })

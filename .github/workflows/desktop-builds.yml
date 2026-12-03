@@ -57,8 +57,12 @@ jobs:
           node-version: 22
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # ponytail: pinned because Rust 1.100's type-inference change breaks
+          # the deprecated `screenshots` crate on Linux (Wayland module). Bump
+          # after migrating screen capture to its successor, `xcap`.
+          toolchain: 1.95.0
           # Both Mac architectures, so the macOS build is a universal app
           # that also runs on Intel Macs (the runner itself is ARM64).
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
